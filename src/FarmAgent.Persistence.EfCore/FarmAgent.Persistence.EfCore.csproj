@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <!--
+    This project needs a real NuGet package, unlike the rest of the repo.
+    Run this once (requires internet access to nuget.org):
+
+      dotnet add src/FarmAgent.Persistence.EfCore package Microsoft.EntityFrameworkCore.Sqlite
+
+    See the README's "Enabling EF Core persistence" section for the full
+    setup, including how to wire it into Program.cs's DI registration.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="8.0.10" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../FarmAgent/FarmAgent.csproj" />
+  </ItemGroup>
+
+</Project>

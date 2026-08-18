@@ -1,0 +1,38 @@
+name: build-and-test
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      # Only the main app and its hand-rolled test project are built here.
+      # src/FarmAgent.Persistence.EfCore is intentionally excluded from the
+      # default solution build - see the README's "Enabling EF Core
+      # persistence" section. If you add that project's package and wire it
+      # in, add its .csproj (or the whole .sln) to the `dotnet build` /
+      # `dotnet test` commands below.
+      - name: Restore
+        run: |
+          dotnet restore src/FarmAgent/FarmAgent.csproj
+          dotnet restore src/FarmAgent.Tests/FarmAgent.Tests.csproj
+
+      - name: Build
+        run: |
+          dotnet build src/FarmAgent/FarmAgent.csproj --no-restore --configuration Release
+          dotnet build src/FarmAgent.Tests/FarmAgent.Tests.csproj --no-restore --configuration Release
+
+      - name: Run tests
+        run: dotnet run --project src/FarmAgent.Tests --no-build --configuration Release

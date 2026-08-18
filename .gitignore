@@ -5,3 +5,9 @@ obj/
 .vscode/
 *.swp
 .DS_Store
+
+# Runtime-generated conversation history (JSON file persistence) and SQLite DB
+data/
+*.db
+*.db-shm
+*.db-wal

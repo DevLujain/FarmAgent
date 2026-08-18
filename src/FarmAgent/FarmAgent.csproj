@@ -7,4 +7,23 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <!--
+    FrameworkReference (not a NuGet PackageReference) pulls in the ASP.NET
+    Core shared framework, which ships Microsoft.Extensions.* assemblies
+    (DependencyInjection, Configuration, Logging, Options, Hosting) as part
+    of the .NET runtime install itself. A plain console app doesn't need
+    ASP.NET Core to use these - this is the standard trick for getting DI /
+    config / logging into a console app without adding NuGet package
+    references for each one individually.
+  -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="appsettings.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
 </Project>

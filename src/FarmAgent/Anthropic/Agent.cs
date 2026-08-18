@@ -1,5 +1,7 @@
 using FarmAgent.Models;
+using FarmAgent.Persistence;
 using FarmAgent.Tools;
+using Microsoft.Extensions.Logging;
 
 namespace FarmAgent.Anthropic;
 
@@ -15,19 +17,45 @@ namespace FarmAgent.Anthropic;
 ///
 /// The loop terminates when stop_reason != "tool_use", or after MaxTurns
 /// iterations as a safety net against a tool that keeps getting called.
+///
+/// Persistence (via IConversationRepository) is optional: pass null and the
+/// agent behaves exactly as before, keeping history only in memory for the
+/// life of the process. Pass a repository + conversation id and every
+/// message is written to SQLite as it happens, so a session can be resumed
+/// later with LoadHistoryAsync.
 /// </summary>
-public class Agent(AnthropicClient client, ToolRegistry tools, string model, string? systemPrompt = null)
+public class Agent(
+    AnthropicClient client,
+    ToolRegistry tools,
+    string model,
+    string? systemPrompt = null,
+    int maxTurns = 8,
+    IConversationRepository? repository = null,
+    int? conversationId = null,
+    ILogger<Agent>? logger = null)
 {
-    private const int MaxTurns = 8;
-
     private readonly List<MessageParam> _history = [];
+    private readonly ILogger<Agent> _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<Agent>.Instance;
+
+    /// <summary>If persistence is configured, load prior turns for this conversation before the next SendAsync call.</summary>
+    public async Task LoadHistoryAsync(CancellationToken ct = default)
+    {
+        if (repository is null || conversationId is null) return;
+
+        var loaded = await repository.LoadConversationAsync(conversationId.Value, ct);
+        _history.Clear();
+        _history.AddRange(loaded);
+        _logger.LogInformation("Loaded {MessageCount} prior messages for conversation {ConversationId}", loaded.Count, conversationId);
+    }
 
     /// <summary>Send a user message, run the tool loop to completion, and return the final assistant text.</summary>
     public async Task<string> SendAsync(string userInput, Action<string>? onToolCall = null, CancellationToken ct = default)
     {
-        _history.Add(MessageParam.User(userInput));
+        var userMessage = MessageParam.User(userInput);
+        _history.Add(userMessage);
+        await PersistAsync(userMessage, ct);
 
-        for (var turn = 0; turn < MaxTurns; turn++)
+        for (var turn = 0; turn < maxTurns; turn++)
         {
             var response = await client.SendMessageAsync(new MessageRequest
             {
@@ -38,7 +66,9 @@ public class Agent(AnthropicClient client, ToolRegistry tools, string model, str
                 Tools = tools.ToToolDefinitions(),
             }, ct);
 
-            _history.Add(MessageParam.Assistant(response.Content));
+            var assistantMessage = MessageParam.Assistant(response.Content);
+            _history.Add(assistantMessage);
+            await PersistAsync(assistantMessage, ct);
 
             if (response.StopReason != "tool_use")
             {
@@ -51,6 +81,7 @@ public class Agent(AnthropicClient client, ToolRegistry tools, string model, str
 
             foreach (var block in response.Content.Where(b => b.Type == "tool_use"))
             {
+                _logger.LogInformation("Tool call: {ToolName} {Input}", block.Name, block.Input);
                 onToolCall?.Invoke($"{block.Name}({block.Input})");
 
                 var result = await tools.ExecuteAsync(block.Name!, block.Input, ct);
@@ -60,11 +91,19 @@ public class Agent(AnthropicClient client, ToolRegistry tools, string model, str
             // Tool results go back to the model as a new "user" turn - that's
             // just how the Messages API represents "here's what happened
             // when you called that tool."
-            _history.Add(MessageParam.User(toolResultBlocks));
+            var toolResultMessage = MessageParam.User(toolResultBlocks);
+            _history.Add(toolResultMessage);
+            await PersistAsync(toolResultMessage, ct);
         }
 
+        _logger.LogWarning("Reached max tool-call turns ({MaxTurns}) without a final answer", maxTurns);
         return "(Stopped: reached the maximum number of tool-call turns without a final answer.)";
     }
+
+    private Task PersistAsync(MessageParam message, CancellationToken ct) =>
+        repository is not null && conversationId is not null
+            ? repository.AppendMessageAsync(conversationId.Value, message, ct)
+            : Task.CompletedTask;
 
     private static string ExtractText(List<Models.ContentBlock> blocks) =>
         string.Join("\n", blocks.Where(b => b.Type == "text").Select(b => b.Text));

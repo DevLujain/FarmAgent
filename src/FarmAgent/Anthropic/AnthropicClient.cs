@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text.Json;
 using FarmAgent.Models;
+using Microsoft.Extensions.Logging;
 
 namespace FarmAgent.Anthropic;
 
@@ -15,16 +16,22 @@ public class AnthropicClient : IDisposable
 {
     private const string ApiVersion = "2023-06-01";
     private readonly HttpClient _http;
+    private readonly ILogger<AnthropicClient> _logger;
 
-    public AnthropicClient(string apiKey, string baseUrl = "https://api.anthropic.com")
+    public AnthropicClient(string apiKey, ILogger<AnthropicClient>? logger = null, string baseUrl = "https://api.anthropic.com")
     {
         _http = new HttpClient { BaseAddress = new Uri(baseUrl) };
         _http.DefaultRequestHeaders.Add("x-api-key", apiKey);
         _http.DefaultRequestHeaders.Add("anthropic-version", ApiVersion);
+        _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<AnthropicClient>.Instance;
     }
 
     public async Task<MessageResponse> SendMessageAsync(MessageRequest request, CancellationToken ct = default)
     {
+        _logger.LogInformation(
+            "Sending request to {Model} with {MessageCount} messages and {ToolCount} tools available",
+            request.Model, request.Messages.Count, request.Tools?.Count ?? 0);
+
         using var httpResponse = await _http.PostAsJsonAsync("/v1/messages", request, JsonOptions.Default, ct);
 
         var body = await httpResponse.Content.ReadAsStringAsync(ct);
@@ -32,13 +39,23 @@ public class AnthropicClient : IDisposable
         if (!httpResponse.IsSuccessStatusCode)
         {
             var errorMessage = TryExtractErrorMessage(body) ?? body;
+            _logger.LogError(
+                "Anthropic API returned {StatusCode}: {ErrorMessage}",
+                (int)httpResponse.StatusCode, errorMessage);
             throw new AnthropicApiException(
                 $"Anthropic API returned {(int)httpResponse.StatusCode} {httpResponse.StatusCode}: {errorMessage}",
                 httpResponse.StatusCode);
         }
 
         var parsed = JsonSerializer.Deserialize<MessageResponse>(body, JsonOptions.Default);
-        return parsed ?? throw new AnthropicApiException("Received an empty response body from Anthropic.", httpResponse.StatusCode);
+        if (parsed is null)
+            throw new AnthropicApiException("Received an empty response body from Anthropic.", httpResponse.StatusCode);
+
+        _logger.LogInformation(
+            "Received response: stop_reason={StopReason}, input_tokens={InputTokens}, output_tokens={OutputTokens}",
+            parsed.StopReason, parsed.Usage?.InputTokens, parsed.Usage?.OutputTokens);
+
+        return parsed;
     }
 
     private static string? TryExtractErrorMessage(string body)

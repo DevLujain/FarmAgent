@@ -1,24 +1,88 @@
 using FarmAgent.Anthropic;
+using FarmAgent.Configuration;
+using FarmAgent.Persistence;
 using FarmAgent.Tools;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
-var apiKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
-if (string.IsNullOrWhiteSpace(apiKey))
+// Microsoft.Extensions.Hosting's generic host wires together configuration,
+// DI, and logging in the way most real .NET services do - appsettings.json
+// is the base layer, environment variables override it, and everything
+// gets built into an IServiceProvider you resolve from instead of `new`-ing
+// things up by hand in Main. This is worth understanding even in a console
+// app: it's the same pattern ASP.NET Core's WebApplicationBuilder uses.
+var builder = Host.CreateApplicationBuilder(args);
+
+// --- Configuration: appsettings.json, then environment variables override it ---
+builder.Configuration.AddEnvironmentVariables();
+
+builder.Services.Configure<FarmAgentSettings>(builder.Configuration.GetSection(FarmAgentSettings.SectionName));
+builder.Services.PostConfigure<FarmAgentSettings>(settings =>
 {
-    Console.Error.WriteLine("Missing ANTHROPIC_API_KEY environment variable.");
-    Console.Error.WriteLine("Set it first, e.g.:");
-    Console.Error.WriteLine("  export ANTHROPIC_API_KEY=sk-ant-...   (macOS/Linux)");
-    Console.Error.WriteLine("  $env:ANTHROPIC_API_KEY=\"sk-ant-...\"   (Windows PowerShell)");
-    return 1;
-}
+    // The API key is a secret and deliberately isn't in appsettings.json -
+    // it's read directly from the environment here rather than the
+    // config-binding pipeline above, so it never accidentally ends up in a
+    // committed settings file.
+    settings.AnthropicApiKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
+});
 
-var model = Environment.GetEnvironmentVariable("ANTHROPIC_MODEL") ?? "claude-sonnet-5";
+// --- Logging: console output, level driven by config (Logging:LogLevel:Default in appsettings.json or env vars) ---
+builder.Logging.ClearProviders();
+builder.Logging.AddConsole();
 
-var registry = new ToolRegistry()
+// --- DI registrations ---
+builder.Services.AddSingleton<ToolRegistry>(_ => new ToolRegistry()
     .Register(new WeatherTool())
     .Register(new CalculatorTool())
-    .Register(new FarmDataTool());
+    .Register(new FarmDataTool()));
 
-using var client = new AnthropicClient(apiKey);
+builder.Services.AddSingleton<AnthropicClient>(sp =>
+{
+    var settings = sp.GetRequiredService<IOptions<FarmAgentSettings>>().Value;
+    var logger = sp.GetRequiredService<ILogger<AnthropicClient>>();
+
+    if (string.IsNullOrWhiteSpace(settings.AnthropicApiKey))
+    {
+        throw new InvalidOperationException(
+            "Missing ANTHROPIC_API_KEY environment variable. Set it before running, e.g.:\n" +
+            "  export ANTHROPIC_API_KEY=sk-ant-...");
+    }
+
+    return new AnthropicClient(settings.AnthropicApiKey, logger);
+});
+
+// Default persistence: zero-dependency JSON file storage. To swap in the
+// EF Core/SQLite version instead, see the README's "Enabling EF Core
+// persistence" section - it's a one-line change here plus a package/project
+// reference.
+builder.Services.AddSingleton<IConversationRepository>(sp =>
+{
+    var settings = sp.GetRequiredService<IOptions<FarmAgentSettings>>().Value;
+    var logger = sp.GetRequiredService<ILogger<JsonFileConversationRepository>>();
+    var dataDir = Path.Combine(AppContext.BaseDirectory, "data");
+    return new JsonFileConversationRepository(dataDir, logger);
+});
+
+using var host = builder.Build();
+
+var loggerFactory = host.Services.GetRequiredService<ILoggerFactory>();
+var settings = host.Services.GetRequiredService<IOptions<FarmAgentSettings>>().Value;
+var repository = host.Services.GetRequiredService<IConversationRepository>();
+var toolRegistry = host.Services.GetRequiredService<ToolRegistry>();
+
+AnthropicClient client;
+try
+{
+    client = host.Services.GetRequiredService<AnthropicClient>();
+}
+catch (InvalidOperationException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 1;
+}
 
 const string systemPrompt =
     "You are FarmAgent, a helpful assistant for a small farm. You have tools to check " +
@@ -26,10 +90,20 @@ const string systemPrompt =
     "they'd give a more accurate or specific answer than you could give from general " +
     "knowledge. Be concise.";
 
-var agent = new Agent(client, registry, model, systemPrompt);
+var conversationId = await repository.StartConversationAsync();
+
+var agent = new Agent(
+    client,
+    toolRegistry,
+    settings.Model,
+    systemPrompt,
+    settings.MaxToolTurns,
+    repository,
+    conversationId,
+    loggerFactory.CreateLogger<Agent>());
 
 Console.WriteLine("FarmAgent - a small tool-calling agent (Ctrl+C or 'exit' to quit)");
-Console.WriteLine($"Model: {model}");
+Console.WriteLine($"Model: {settings.Model}  |  Conversation #{conversationId} (saved to data/conversations/)");
 Console.WriteLine("Try: \"What fields do I have?\", \"What's the weather in Massa?\", \"What's 18% of 240 hectares?\"");
 Console.WriteLine();
 
